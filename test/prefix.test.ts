@@ -47,6 +47,8 @@ function responseStream(requestNumber: number, toolCallCount: number): Response 
 
 async function runFixture(toolCallCount: number) {
 	const directory = mkdtempSync(join(tmpdir(), "context-heads-up-test-"));
+	const previousAgentDirectory = process.env.PI_CODING_AGENT_DIR;
+	process.env.PI_CODING_AGENT_DIR = directory;
 	const previousFetch = globalThis.fetch;
 	const requests: WireRequest[] = [];
 	const requestUrls: string[] = [];
@@ -109,6 +111,8 @@ async function runFixture(toolCallCount: number) {
 	} finally {
 		session?.dispose();
 		globalThis.fetch = previousFetch;
+		if (previousAgentDirectory === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = previousAgentDirectory;
 		rmSync(directory, { recursive: true, force: true });
 	}
 }

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -7,7 +7,8 @@ const extensionDirectory = resolve(import.meta.dir, "..");
 const piBinary = process.env.PI_BINARY ?? join(extensionDirectory, "node_modules", ".bin", "pi");
 
 type WireRequest = { system: unknown; tools: unknown; messages: unknown[] };
-type RunOptions = { mode?: "json"; compaction?: Record<string, unknown>; promptPadding?: string };
+type RunOptions = { mode?: "json"; compaction?: Record<string, unknown>; promptPadding?: string; settingsAtPrompt?: Array<string | Uint8Array | undefined> };
+const settingsFilename = "pi-context-auto-heads-up.json";
 
 function textResponse(text: string, inputTokens: number): Response {
 	const events: Array<[string, Record<string, unknown>]> = [
@@ -56,6 +57,8 @@ async function runPrint(answers: Array<{ text: string; inputTokens: number }>, o
 	const invocations: Array<{ exitCode: number; stdout: string; stderr: string }> = [];
 	try {
 		for (const [index] of answers.entries()) {
+			const settings = options.settingsAtPrompt?.[index];
+			if (settings !== undefined) writeFileSync(join(agentDirectory, settingsFilename), settings);
 			const process = Bun.spawn([piBinary, "-p", "--offline", "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-themes", "--no-context-files",
 				"-e", extensionDirectory, "--model", "fixture/fixture-model", ...(options.mode ? ["--mode", options.mode] : []), ...(index > 0 ? ["-c"] : []), `Synthetic prompt ${index + 1}.${index < 2 ? options.promptPadding ?? "" : ""}`],
 				{ cwd: workDirectory, env: environment, stdout: "pipe", stderr: "pipe" });
@@ -65,15 +68,86 @@ async function runPrint(answers: Array<{ text: string; inputTokens: number }>, o
 		const sessionsDirectory = join(agentDirectory, "sessions");
 		const sessionFile = readdirSync(sessionsDirectory, { recursive: true }).map(String).find((name) => name.endsWith(".jsonl"));
 		const entries = readFileSync(join(sessionsDirectory, sessionFile!), "utf8").trim().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>);
-		return { invocations, requests, entries, summaries };
+		const settingsPath = join(agentDirectory, settingsFilename);
+		const savedBytes = existsSync(settingsPath) ? readFileSync(settingsPath) : undefined;
+		return { invocations, requests, entries, summaries, savedBytes, savedSettings: savedBytes?.toString("utf8") };
 	} finally {
 		server.stop(true);
 		rmSync(home, { recursive: true, force: true });
 	}
 }
 
-test("pi -p prints a final answer whose response crosses a threshold, without another model call", async () => {
-	const { invocations, requests, entries } = await runPrint([{ text: "FINAL_ANSWER", inputTokens: 76_000 }]);
+test("a configured decimal stop supplies the exact custom warning when a print session resumes", async () => {
+	const message = "Write a handoff if you’re still working.\nKeep it brief.";
+	const settings = JSON.stringify({ stops: [{ percent: 82, message: "Higher" }, { percent: 60.5, message }, { percent: 35, message: "Lower" }] });
+	const { invocations, requests, entries, savedSettings } = await runPrint([
+		{ text: "FIRST_ANSWER", inputTokens: 76_000 },
+		{ text: "SECOND_ANSWER", inputTokens: 77_000 },
+	], { settingsAtPrompt: [settings] });
+	expect(savedSettings).toBe(settings);
+	expect(invocations.map(({ stdout }) => stdout)).toEqual(["FIRST_ANSWER\n", "SECOND_ANSWER\n"]);
+	expect(requests).toHaveLength(2);
+	expect(entries.filter((entry) => entry.customType === "context-auto-heads-up").map(({ content, display }) => ({ content, display })))
+		.toEqual([{ content: message, display: false }]);
+	expect(JSON.stringify(requests[1]!.messages)).toContain(JSON.stringify(message));
+});
+
+const BUILT_INS = [
+	{ percent: 50, message: "Automatic heads-up: context usage just crossed 50%. If more than half the expected work remains, tell your human or leader: “About half my context window remains, but more than half the work is still ahead.” Consider delegating high-noise read-only tasks to sub-agents/teams. You still have lots of headroom left." },
+	{ percent: 75, message: "Automatic heads up: you just crossed 75% context window usage. Unless less than a quarter of the work is left, inform your human or your leader, and lower the threshold for what you delegate to dispatched sub-agents/teams: besides read-only scouting, delegate file writing and editing to context-inheriting clones of yourself." },
+	{ percent: 90, message: "Automatic heads up: you just crossed 90% context window usage. Unless you have completed all work, inform your human or leader of this. If you are managing other AIs, inform them too. They need to know before your session caps out. If you are running unattended, write a handoff doc. Switch gears to hands-off, my-fingers-are-other-AIs mode. Don’t CRUD files and Bash yourself. Dispatch non context-inheriting sub-agents and teams to get you the stuff you need done. Use terse and dense communication style (you to them and them to you) for token eco." },
+];
+
+test.each([
+	["empty stops list", '{"stops":[]}', "The stops list is empty."],
+	["malformed JSON", '{"stops": [', "JSON"],
+	["duplicate percentages", '{"stops":[{"percent":12,"message":"Do not use"},{"percent":12,"message":"Duplicate"}]}', "repeats 12%"],
+])("%s warns without overwriting the file or preventing the built-in warning", async (_name, settings, problem) => {
+	const { invocations, entries, savedSettings } = await runPrint([{ text: "ANSWER", inputTokens: 76_000 }], { mode: "json", settingsAtPrompt: [settings] });
+	expect(invocations[0]!.exitCode).toBe(0);
+	expect(invocations[0]!.stdout).toContain("ANSWER");
+	expect(invocations[0]!.stderr).toContain("using built-in stops");
+	expect(invocations[0]!.stderr).toContain(settingsFilename);
+	expect(invocations[0]!.stderr).toContain(problem);
+	expect(entries.filter((entry) => entry.customType === "context-auto-heads-up").map(({ content }) => content)).toEqual([BUILT_INS[1]!.message]);
+	expect(savedSettings).toBe(settings);
+});
+
+test("invalid UTF-8 falls back to built-ins without modifying any bytes", async () => {
+	const corrupt = Buffer.concat([Buffer.from('{"stops":[{"percent":60,"message":"'), Buffer.of(0xff), Buffer.from('"}]}')]);
+	const { invocations, entries, savedBytes } = await runPrint([{ text: "ANSWER", inputTokens: 76_000 }], { mode: "json", settingsAtPrompt: [corrupt] });
+	expect(invocations[0]!.exitCode).toBe(0);
+	expect(invocations[0]!.stdout).toContain("ANSWER");
+	expect(savedBytes).toEqual(corrupt);
+	expect(entries.filter((entry) => entry.customType === "context-auto-heads-up").map(({ content }) => content)).toEqual([BUILT_INS[1]!.message]);
+	expect(invocations[0]!.stderr).toContain("using built-in stops");
+	expect(invocations[0]!.stderr).toContain("UTF-8");
+});
+
+test("a correctly encoded replacement character is preserved as custom text", async () => {
+	const settings = '{"stops":[{"percent":60,"message":"�"}]}';
+	const { invocations, entries } = await runPrint([{ text: "ANSWER", inputTokens: 76_000 }], { mode: "json", settingsAtPrompt: [settings] });
+	expect(invocations[0]!.stderr).toBe("");
+	expect(entries.filter((entry) => entry.customType === "context-auto-heads-up").map(({ content }) => content)).toEqual(["�"]);
+});
+
+test("a valid list without the pending stop drops it; re-adding the stop does not replay it", async () => {
+	const custom = JSON.stringify({ stops: [{ percent: 60.5, message: "A removed stop" }] });
+	const { invocations, entries, requests } = await runPrint([
+		{ text: "RECORD_CROSSING", inputTokens: 76_000 },
+		{ text: "REMOVED_STOP", inputTokens: 96_000 },
+		{ text: "RE_ADDED_STOP", inputTokens: 96_000 },
+	], { settingsAtPrompt: [custom, '{"stops":[{"percent":25,"message":"Still configured"}]}', custom] });
+	expect(invocations.map(({ stdout }) => stdout)).toEqual(["RECORD_CROSSING\n", "REMOVED_STOP\n", "RE_ADDED_STOP\n"]);
+	expect(invocations.every(({ stderr }) => stderr === "")).toBe(true);
+	expect(requests).toHaveLength(3);
+	expect(entries.some((entry) => entry.customType === "context-auto-heads-up-crossing")).toBe(true);
+	expect(entries.filter((entry) => entry.customType === "context-auto-heads-up")).toEqual([]);
+});
+
+test("pi -p creates the exact built-ins and prints an answer that crosses a default threshold without another call", async () => {
+	const { invocations, requests, entries, savedSettings } = await runPrint([{ text: "FINAL_ANSWER", inputTokens: 76_000 }]);
+	expect(savedSettings && JSON.parse(savedSettings)).toEqual({ stops: BUILT_INS });
 	expect(invocations[0]!.stderr).toBe("");
 	expect(invocations[0]!.exitCode).toBe(0);
 	expect(invocations[0]!.stdout).toBe("FINAL_ANSWER\n");
@@ -90,7 +164,7 @@ test("a crossing recorded on a final answer reaches the next prompt's model call
 	expect(invocations.map(({ stdout }) => stdout)).toEqual(["FIRST_ANSWER\n", "SECOND_ANSWER\n"]);
 	expect(requests).toHaveLength(2);
 	expect(JSON.stringify(requests[0]!.messages)).not.toContain("crossed 75%");
-	expect(JSON.stringify(requests[1]!.messages)).toContain("crossed 75%");
+	expect(JSON.stringify(requests[1]!.messages)).toContain(JSON.stringify(BUILT_INS[1]!.message));
 	expect(requests[1]!.system).toEqual(requests[0]!.system);
 	expect(requests[1]!.tools).toEqual(requests[0]!.tools);
 	const withoutCacheControl = (messages: unknown[]) => JSON.parse(JSON.stringify(messages, (key, value: unknown) => key === "cache_control" ? undefined : value)) as unknown[];
