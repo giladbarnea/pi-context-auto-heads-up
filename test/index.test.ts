@@ -1,6 +1,21 @@
-import { expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import contextAutoHeadsUp from "../index.ts";
+
+const previousAgentDirectory = process.env.PI_CODING_AGENT_DIR;
+let agentDirectory: string;
+beforeEach(() => {
+	agentDirectory = mkdtempSync(join(tmpdir(), "context-heads-up-events-"));
+	process.env.PI_CODING_AGENT_DIR = agentDirectory;
+});
+afterEach(() => {
+	rmSync(agentDirectory, { recursive: true, force: true });
+	if (previousAgentDirectory === undefined) delete process.env.PI_CODING_AGENT_DIR;
+	else process.env.PI_CODING_AGENT_DIR = previousAgentDirectory;
+});
 
 type EventHandler = (
 	event: Record<string, unknown>,
@@ -14,6 +29,13 @@ type HeadsUpMessage = {
 };
 
 type BeforeAgentStartResult = { message: HeadsUpMessage };
+type CommandHandler = (args: string, context: ExtensionContext) => unknown | Promise<unknown>;
+type TestMenu<T> = (
+	tui: { terminal: { rows: number }; requestRender(): void },
+	theme: { fg(color: string, text: string): string; bold(text: string): string },
+	keybindings: { matches(key: string, binding: string): boolean },
+	done: (value: T) => void,
+) => { handleInput(key: string): void; render(width: number): string[] };
 
 type BranchEntry = { type: string; customType?: string; data?: unknown; content?: string; message?: unknown };
 
@@ -25,6 +47,10 @@ function createHarness(initialContextPercent: number | null, branch: BranchEntry
 	let contextPercent = initialContextPercent;
 	let pendingMessages = false;
 	const handlers = new Map<string, EventHandler[]>();
+	const commands = new Map<string, CommandHandler>();
+	let menuKeys: string[] = [];
+	const frames: string[] = [];
+	let newMessage: string | undefined;
 	const notifications: string[] = [];
 	const queuedMessages: Array<{ message: HeadsUpMessage; options: { triggerTurn?: boolean } }> = [];
 	const extensionContext = {
@@ -33,9 +59,27 @@ function createHarness(initialContextPercent: number | null, branch: BranchEntry
 		hasPendingMessages: () => pendingMessages,
 		// Pi measures a reading only from a response newer than every context edit and compaction; the harness's readings are such measurements.
 		sessionManager: { getBranch: () => [...branch, measuredResponse(contextPercent)] },
-		ui: { notify(message: string) { notifications.push(message); } },
+		ui: {
+			notify(message: string) { notifications.push(message); },
+			async editor() { return newMessage; },
+			async confirm() { return true; },
+			custom<T>(factory: TestMenu<T>): Promise<T> {
+				return new Promise((resolve) => {
+					let closed = false;
+					const menu = factory({ terminal: { rows: 29 }, requestRender() {} }, { fg: (_color, text) => text, bold: (text) => text },
+						{ matches: (key, binding) => binding === `tui.select.${key}` }, (value) => { closed = true; resolve(value); });
+					while (!closed) {
+						const key = menuKeys.shift();
+						if (!key) throw new Error("Unexpected settings prompt");
+						menu.handleInput(key);
+						if (!closed) frames.push(menu.render(102).join("\n"));
+					}
+				});
+			},
+		},
 	} as unknown as ExtensionContext;
 	const pi = {
+		registerCommand(name: string, command: { handler: CommandHandler }) { commands.set(name, command.handler); },
 		on(eventName: string, handler: EventHandler) { handlers.set(eventName, [...handlers.get(eventName) ?? [], handler]); },
 		sendMessage(message: HeadsUpMessage, options: { triggerTurn?: boolean }) {
 			queuedMessages.push({ message, options });
@@ -51,6 +95,16 @@ function createHarness(initialContextPercent: number | null, branch: BranchEntry
 		branch,
 		notifications,
 		queuedMessages,
+		async editFirstStopMessage(message: string) {
+			menuKeys = ["confirm", "cancel"];
+			newMessage = message;
+			await commands.get("context-heads-up")!("", extensionContext);
+		},
+		async removeFirstStop() {
+			menuKeys = ["d", "cancel"];
+			await commands.get("context-heads-up")!("", extensionContext);
+			return frames.join("\n");
+		},
 		setContextPercent(value: number | null) { contextPercent = value; },
 		setPendingMessages(value: boolean) { pendingMessages = value; },
 		async emit(eventName: string, event: Record<string, unknown> = eventName === "turn_end" ? { toolResults: [{}] } : {}) {
@@ -68,6 +122,78 @@ function createHarness(initialContextPercent: number | null, branch: BranchEntry
 		},
 	};
 }
+
+test("saving an existing stop from a stale session preserves a stop added on disk and adopts it live", async () => {
+	const settingsPath = join(agentDirectory, "pi-context-auto-heads-up.json");
+	const first = { percent: 50, message: "Initial 50% message" };
+	const added = { percent: 25, message: "Another Pi added this stop" };
+	writeFileSync(settingsPath, JSON.stringify({ stops: [first] }));
+	const session = createHarness(10);
+	await session.emit("session_start");
+	writeFileSync(settingsPath, JSON.stringify({ stops: [added, first] }));
+
+	await session.editFirstStopMessage("Updated 50% message");
+	expect(JSON.parse(readFileSync(settingsPath, "utf8"))).toEqual({ stops: [added, { percent: 50, message: "Updated 50% message" }] });
+	session.setContextPercent(26);
+	await session.emit("turn_end");
+	expect(session.queuedMessages.map(({ message }) => message.content)).toEqual([added.message]);
+});
+
+test("D on the last stop keeps its settings and shows an inline error", async () => {
+	const settingsPath = join(agentDirectory, "pi-context-auto-heads-up.json");
+	const settings = JSON.stringify({ stops: [{ percent: 50, message: "Keep this stop" }] });
+	writeFileSync(settingsPath, settings);
+	const session = createHarness(10);
+	await session.emit("session_start");
+
+	const frame = await session.removeFirstStop();
+	expect(readFileSync(settingsPath, "utf8")).toBe(settings);
+	expect(frame).toContain("Cannot remove the last stop.");
+	expect(frame).toContain("Disable the extension to turn off heads-ups.");
+	expect(frame).toContain("Keep this stop");
+	expect(session.notifications).toEqual([]);
+});
+
+test("a stale two-stop screen cannot save an empty list after another writer removes one", async () => {
+	const settingsPath = join(agentDirectory, "pi-context-auto-heads-up.json");
+	const remaining = { percent: 50, message: "Keep the last stop" };
+	writeFileSync(settingsPath, JSON.stringify({ stops: [remaining, { percent: 75, message: "Removed elsewhere" }] }));
+	const session = createHarness(10);
+	await session.emit("session_start");
+	const updated = JSON.stringify({ stops: [remaining] });
+	writeFileSync(settingsPath, updated);
+
+	await session.removeFirstStop();
+	expect(readFileSync(settingsPath, "utf8")).toBe(updated);
+	expect(session.notifications).toEqual([expect.stringContaining("The stops list is empty.")]);
+});
+
+test.each([
+	{ label: "changed", stops: [{ percent: 50, message: "Another Pi changed this message" }] },
+	{ label: "removed", stops: [{ percent: 30, message: "Another stop remains" }] },
+])("settings refuses to save over a stop another writer $label", async ({ stops }) => {
+	const settingsPath = join(agentDirectory, "pi-context-auto-heads-up.json");
+	writeFileSync(settingsPath, JSON.stringify({ stops: [{ percent: 50, message: "Initial message" }] }));
+	const session = createHarness(10);
+	await session.emit("session_start");
+	const updated = JSON.stringify({ stops });
+	writeFileSync(settingsPath, updated);
+	await session.editFirstStopMessage("Stale edit");
+	expect(readFileSync(settingsPath, "utf8")).toBe(updated);
+	expect(session.notifications).toEqual([expect.stringContaining("50% stop changed or was removed")]);
+});
+
+test("two overlapping saves cannot both replace the same stop", async () => {
+	const settingsPath = join(agentDirectory, "pi-context-auto-heads-up.json");
+	writeFileSync(settingsPath, JSON.stringify({ stops: [{ percent: 50, message: "Initial message" }] }));
+	const sessions = [createHarness(10), createHarness(10)];
+	await Promise.all(sessions.map((session) => session.emit("session_start")));
+	await Promise.all(sessions.map((session, index) => session.editFirstStopMessage(`Session ${index} message`)));
+
+	const saved = sessions.map(({ notifications }) => notifications.includes("Saved context heads-up settings."));
+	expect(saved.filter(Boolean)).toHaveLength(1);
+	expect(JSON.parse(readFileSync(settingsPath, "utf8"))).toEqual({ stops: [{ percent: 50, message: `Session ${saved.indexOf(true)} message` }] });
+});
 
 test("persists a hidden mid-run warning at crossing without requesting a continuation", async () => {
 	const harness = createHarness(49);

@@ -1,35 +1,12 @@
-/** Give the agent one hidden heads-up when context usage crosses 50%, 75%, or 90%, and one after every compaction. */
-import { calculateContextTokens, getLastAssistantUsage, type ExtensionAPI, type ExtensionContext, type SessionEntry, type TurnEndEvent } from "@earendil-works/pi-coding-agent";
+/** Give the agent a hidden heads-up at configured context stops and after each compaction. */
+import { join } from "node:path";
+import { calculateContextTokens, getAgentDir, getLastAssistantUsage, type ExtensionAPI, type ExtensionContext, type SessionEntry, type TurnEndEvent } from "@earendil-works/pi-coding-agent";
+import { openSettings } from "./settings-screen.ts";
+import { DEFAULT_STOPS, loadStops, saveStopEdit, type Stop } from "./settings.ts";
 
-type ContextAutoHeadsUpMessage = {
-	readonly customType: "context-auto-heads-up";
-	readonly content: string;
-	readonly display: false;
-};
-
-const CONTEXT_AUTO_HEADS_UP_MESSAGE_BY_CONTEXT_PERCENT: Readonly<Record<number, ContextAutoHeadsUpMessage>> = {
-	50: {
-		customType: "context-auto-heads-up",
-		content:
-			"Automatic heads-up: context usage just crossed 50%. If more than half the expected work remains, tell your human or leader: “About half my context window remains, but more than half the work is still ahead.” Consider delegating high-noise read-only tasks to sub-agents/teams. You still have lots of headroom left.",
-		display: false,
-	},
-	75: {
-		customType: "context-auto-heads-up",
-		content:
-			"Automatic heads up: you just crossed 75% context window usage. Unless less than a quarter of the work is left, inform your human or your leader, and lower the threshold for what you delegate to dispatched sub-agents/teams: besides read-only scouting, delegate file writing and editing to context-inheriting clones of yourself.",
-		display: false,
-	},
-	90: {
-		customType: "context-auto-heads-up",
-		content:
-			"Automatic heads up: you just crossed 90% context window usage. Unless you have completed all work, inform your human or leader of this. If you are managing other AIs, inform them too. They need to know before your session caps out. If you are running unattended, write a handoff doc. Switch gears to hands-off, my-fingers-are-other-AIs mode. Don’t CRUD files and Bash yourself. Dispatch non context-inheriting sub-agents and teams to get you the stuff you need done. Use terse and dense communication style (you to them and them to you) for token eco.",
-		display: false,
-	},
-};
-const CONTEXT_THRESHOLDS = Object.keys(CONTEXT_AUTO_HEADS_UP_MESSAGE_BY_CONTEXT_PERCENT)
-	.map(Number)
-	.sort((first, second) => first - second);
+function headsUpMessage(content: string): { customType: "context-auto-heads-up"; content: string; display: false } {
+	return { customType: "context-auto-heads-up", content, display: false };
+}
 
 const CROSSING_ENTRY_TYPE = "context-auto-heads-up-crossing";
 const COMPACTION_ENTRY_TYPE = "context-auto-heads-up-compaction";
@@ -79,7 +56,7 @@ function getRequestContextPercent(message: TurnEndEvent["message"], ctx: Extensi
 /** The latest crossing recorded on the branch and not yet delivered. Any later compaction, observed by this extension or not, discards it: it measured the pre-compaction context. */
 function findUndeliveredCrossing(ctx: ExtensionContext): number | null {
 	for (const entry of [...ctx.sessionManager.getBranch()].reverse()) {
-		if (entry.type === "custom" && entry.customType === CROSSING_ENTRY_TYPE) return (entry.data as { threshold: number }).threshold;
+		if (entry.type === "custom" && entry.customType === CROSSING_ENTRY_TYPE) return (entry.data as { threshold: number | null }).threshold;
 		if (entry.type === "custom_message" && entry.customType === "context-auto-heads-up") return null;
 		if (entry.type === "compaction" || (entry.type === "custom" && entry.customType === COMPACTION_ENTRY_TYPE)) return null;
 	}
@@ -108,38 +85,72 @@ function mustKeepAnswerLast(event: TurnEndEvent, ctx: ExtensionContext): boolean
 
 export default function (pi: ExtensionAPI) {
 	let previousContextPercent = 0;
-	let pendingThreshold: number | null = null;
+	let pendingStop: Stop | undefined;
+	let stops = DEFAULT_STOPS;
+	let settingsError: string | undefined;
+	const settingsPath = join(getAgentDir(), "pi-context-auto-heads-up.json");
+
+	function discardRemovedCrossing(ctx: ExtensionContext): void {
+		const recordedThreshold = findUndeliveredCrossing(ctx);
+		if (recordedThreshold !== null && !stops.some(({ percent }) => percent === recordedThreshold)) {
+			// A later reload that re-adds this stop must not revive the old crossing.
+			pi.appendEntry(CROSSING_ENTRY_TYPE, { threshold: null });
+		}
+	}
 
 	function observeContextUsage(ctx: ExtensionContext, currentContextPercent = getContextPercent(ctx)): void {
 		if (currentContextPercent === null) return;
 
-		const crossedThresholds = CONTEXT_THRESHOLDS.filter((threshold) => previousContextPercent < threshold && currentContextPercent >= threshold);
-		const crossedThreshold = crossedThresholds[crossedThresholds.length - 1];
+		const crossedStop = stops.filter(({ percent }) => previousContextPercent < percent && currentContextPercent >= percent).at(-1);
 		previousContextPercent = currentContextPercent;
-		if (pendingThreshold !== null && currentContextPercent < pendingThreshold) pendingThreshold = null;
-		if (crossedThreshold !== undefined) pendingThreshold = crossedThreshold;
+		if (pendingStop && currentContextPercent < pendingStop.percent) pendingStop = undefined;
+		if (crossedStop) pendingStop = crossedStop;
 	}
 
-	pi.on("session_start", (_event, ctx) => {
+	pi.on("session_start", async (_event, ctx) => {
 		previousContextPercent = getContextPercent(ctx) ?? getLastMeasuredContextPercent(ctx) ?? 0;
-		pendingThreshold = null;
+		pendingStop = undefined;
+		settingsError = undefined;
+		try {
+			stops = await loadStops(settingsPath);
+		} catch (error) {
+			stops = DEFAULT_STOPS;
+			settingsError = `${settingsPath}: ${error instanceof Error ? error.message : String(error)}`;
+			const warning = `Context heads-up settings: using built-in stops. ${settingsError}`;
+			if (ctx.hasUI) ctx.ui.notify(warning, "error");
+			else console.error(warning);
+		}
+		discardRemovedCrossing(ctx);
+	});
+
+	pi.registerCommand("context-heads-up", {
+		description: "Configure context heads-up stops and messages",
+		async handler(_args, ctx) {
+			if (ctx.mode !== "tui") return;
+			await openSettings(ctx.ui, stops, async (original, replacement) => {
+				stops = await saveStopEdit(settingsPath, original, replacement);
+				pendingStop = stops.find(({ percent }) => percent === pendingStop?.percent);
+				discardRemovedCrossing(ctx);
+				return stops;
+			}, settingsError);
+		},
 	});
 
 	pi.on("session_compact", () => {
-		pendingThreshold = null;
+		pendingStop = undefined;
 		pi.appendEntry(COMPACTION_ENTRY_TYPE, {});
 	});
 
 	pi.on("before_agent_start", (_event, ctx) => {
 		observeContextUsage(ctx);
 		const recordedThreshold = findUndeliveredCrossing(ctx);
-		const threshold = recordedThreshold ?? pendingThreshold;
-		if (threshold === null) return;
+		const recordedStop = stops.find(({ percent }) => percent === recordedThreshold);
+		const stop = recordedStop ?? pendingStop;
+		if (!stop) return;
 
-		const message = CONTEXT_AUTO_HEADS_UP_MESSAGE_BY_CONTEXT_PERCENT[threshold];
-		ctx.ui.notify(`Gave the agent a ${threshold}% context heads-up.`);
-		if (recordedThreshold === null) pendingThreshold = null;
-		return { message };
+		ctx.ui.notify(`Gave the agent a ${stop.percent}% context heads-up.`);
+		if (!recordedStop) pendingStop = undefined;
+		return { message: headsUpMessage(stop.message) };
 	});
 
 	// Registered after the crossing handler, so a notice delivered at the same prompt follows any earlier warning.
@@ -154,18 +165,17 @@ export default function (pi: ExtensionAPI) {
 		const keepAnswerLast = mustKeepAnswerLast(event, ctx);
 		const notice = keepAnswerLast ? undefined : takeCompactionNotice(ctx);
 		if (notice) pi.sendMessage(notice, { triggerTurn: false });
-		if (pendingThreshold === null) return;
+		if (!pendingStop) return;
 
+		const stop = pendingStop;
+		pendingStop = undefined;
 		// Record the crossing durably instead; the next prompt delivers it, even after resume.
 		if (keepAnswerLast) {
-			pi.appendEntry(CROSSING_ENTRY_TYPE, { threshold: pendingThreshold });
-			pendingThreshold = null;
+			pi.appendEntry(CROSSING_ENTRY_TYPE, { threshold: stop.percent });
 			return;
 		}
 
-		const message = CONTEXT_AUTO_HEADS_UP_MESSAGE_BY_CONTEXT_PERCENT[pendingThreshold];
-		ctx.ui.notify(`Gave the agent a ${pendingThreshold}% context heads-up.`);
-		pendingThreshold = null;
-		pi.sendMessage(message, { triggerTurn: false });
+		ctx.ui.notify(`Gave the agent a ${stop.percent}% context heads-up.`);
+		pi.sendMessage(headsUpMessage(stop.message), { triggerTurn: false });
 	});
 }
