@@ -10,9 +10,11 @@ const CONTEXT_WINDOW = 100_000;
 const MEASURED_PER_ESTIMATED = 1.3;
 
 const piVersion = (await new Response(Bun.spawn([piBinary, "--version"], { stdout: "pipe" }).stdout).text()).trim();
-if (!/^1\.[56]\.\d+$/.test(piVersion)) throw new Error(`these tests target Pi 1.5 or 1.6, got ${JSON.stringify(piVersion)} from ${piBinary}`);
+if (!/^1\.[78]\.\d+$/.test(piVersion)) throw new Error(`these tests target Pi 1.7 or 1.8, got ${JSON.stringify(piVersion)} from ${piBinary}`);
 
 type Reply = { text: string } | { tool: string } | { overloaded: true };
+/** A prompt, a `!!` command (output stored but kept out of model context), or a fresh process resuming the session with `-c`. */
+type Step = string | { excludedBash: string } | { restart: true };
 type SessionEntry = Record<string, unknown>;
 
 function streamReply(reply: Reply, inputTokens: number): Response {
@@ -51,10 +53,10 @@ function bigPrompt(percent: number): string {
 }
 
 /**
- * Run prompts through real Pi with this extension against scripted replies, sharing one session.
- * `rpc` runs all prompts in one `pi --mode rpc` process; `json` runs `pi -p --mode json` per prompt, resuming with `-c`.
+ * Run steps through real Pi with this extension against scripted replies, sharing one session.
+ * `rpc` runs steps in one `pi --mode rpc` process until a restart; `json` runs `pi -p --mode json` per prompt, resuming with `-c`.
  */
-async function runPi(mode: "rpc" | "json", prompts: string[], replies: Reply[], options: { contextEditor?: boolean; maxRetries?: number } = {}) {
+async function runPi(mode: "rpc" | "json", steps: Step[], replies: Reply[], options: { contextEditor?: boolean; maxRetries?: number } = {}) {
 	const home = mkdtempSync(join(tmpdir(), "context-heads-up-estimate-"));
 	const agentDirectory = join(home, "agent");
 	const workDirectory = join(home, "work");
@@ -86,8 +88,15 @@ async function runPi(mode: "rpc" | "json", prompts: string[], replies: Reply[], 
 	const baseArguments = [piBinary, "--offline", "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-themes", "--no-context-files",
 		"-e", extensionDirectory, ...(options.contextEditor ? ["-e", editorFile] : []), "--model", "fixture/fixture-model"];
 	try {
-		if (mode === "rpc") await runRpc([...baseArguments, "--mode", "rpc"], prompts, workDirectory, environment);
-		else for (const [index, prompt] of prompts.entries()) {
+		if (mode === "rpc") {
+			const processes: Array<Array<Exclude<Step, { restart: true }>>> = [[]];
+			for (const step of steps) {
+				if (typeof step === "object" && "restart" in step) processes.push([]);
+				else processes.at(-1)!.push(step);
+			}
+			for (const [index, processSteps] of processes.entries()) await runRpc([...baseArguments, "--mode", "rpc", ...(index > 0 ? ["-c"] : [])], processSteps, workDirectory, environment);
+		} else for (const [index, prompt] of steps.entries()) {
+			if (typeof prompt !== "string") throw new Error(`json mode runs prompts only, got ${JSON.stringify(prompt)}`);
 			// The prompt goes over stdin: Linux caps one argv entry at 128 KiB (MAX_ARG_STRLEN), and padded prompts exceed it.
 			const child = Bun.spawn([...baseArguments, "-p", "--mode", "json", ...(index > 0 ? ["-c"] : [])], { cwd: workDirectory, env: environment, stdin: new Blob([prompt]), stdout: "pipe", stderr: "pipe" });
 			await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
@@ -104,8 +113,8 @@ async function runPi(mode: "rpc" | "json", prompts: string[], replies: Reply[], 
 	}
 }
 
-/** Drive one `pi --mode rpc` process: each prompt waits for `agent_settled`. */
-async function runRpc(command: string[], prompts: string[], cwd: string, env: Record<string, string>): Promise<void> {
+/** Drive one `pi --mode rpc` process: each prompt waits for `agent_settled`, each `!!` command for its response. */
+async function runRpc(command: string[], steps: Array<Exclude<Step, { restart: true }>>, cwd: string, env: Record<string, string>): Promise<void> {
 	const child = Bun.spawn(command, { cwd, env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
 	const stderrText = new Response(child.stderr).text();
 	const reader = child.stdout.getReader();
@@ -125,12 +134,13 @@ async function runRpc(command: string[], prompts: string[], cwd: string, env: Re
 			buffered += decoder.decode(value, { stream: true });
 		}
 	}
-	for (const [index, prompt] of prompts.entries()) {
-		const id = `prompt-${index}`;
-		child.stdin.write(JSON.stringify({ id, type: "prompt", message: prompt }) + "\n");
+	for (const [index, step] of steps.entries()) {
+		const id = `step-${index}`;
+		const request = typeof step === "string" ? { id, type: "prompt", message: step } : { id, type: "bash", command: step.excludedBash, excludeFromContext: true };
+		child.stdin.write(JSON.stringify(request) + "\n");
 		const response = await waitFor((record) => record.type === "response" && record.id === id);
 		if (response.success !== true) throw new Error(`rpc ${id} failed: ${JSON.stringify(response)}`);
-		await waitFor((record) => record.type === "agent_settled");
+		if (typeof step === "string") await waitFor((record) => record.type === "agent_settled");
 	}
 	child.stdin.end();
 	await child.exited;
@@ -179,4 +189,25 @@ test("with no editing extension, resuming after exhausted retries does not repea
 	expectAbove75FromBigPrompt(result.measuredPercents, 5);
 	expect(result.contextEdits).toBeGreaterThan(0);
 	expect(result.headsUps).toEqual(["75"]);
+});
+
+/** About 12% of the window by Pi's chars/4 estimate: 480 lines of 100 bytes stay under Pi's 50 KB and 2,000-line output limits, so nothing is truncated. */
+const LARGE_EXCLUDED_OUTPUT = { excludedBash: `yes ${"x".repeat(99)} | head -n 480` };
+
+function expectBelow50(measuredPercents: number[], requests: number): void {
+	expect(measuredPercents).toHaveLength(requests);
+	expect(measuredPercents.every((percent) => percent > 35 && percent < 50), `measured ${JSON.stringify(measuredPercents)}`).toBe(true);
+}
+
+test("a large `!!` output, which the model never sees, does not count toward a threshold", async () => {
+	const result = await runPi("rpc", [bigPrompt(40), LARGE_EXCLUDED_OUTPUT, "second prompt"], [{ text: "OK" }, { text: "OK" }]);
+	expectBelow50(result.measuredPercents, 2);
+	expect(result.headsUps).toEqual([]);
+});
+
+test("resuming after a large `!!` output starts from the measured usage, so a later crossing still warns", async () => {
+	const result = await runPi("rpc", [bigPrompt(40), LARGE_EXCLUDED_OUTPUT, { restart: true }, bigPrompt(15)], [{ text: "OK" }, { text: "OK" }]);
+	expectBelow50(result.measuredPercents.slice(0, 1), 1);
+	expect(result.measuredPercents[1]!, `measured ${JSON.stringify(result.measuredPercents)}`).toBeGreaterThanOrEqual(50);
+	expect(result.headsUps).toEqual(["50"]);
 });
