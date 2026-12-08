@@ -1,19 +1,21 @@
 <div align="center">
 
-# pi-context-auto-heads-up
+# Context Auto Heads-Up
 
-> Keep the agent aware of its remaining context window.
+> **Your agent hears when its context fills up.**
 
-[![pi extension](https://img.shields.io/badge/pi-extension-blueviolet)](https://github.com/earendil-works/pi)
-[![npm version](https://img.shields.io/npm/v/%40giladbarnea%2Fpi-context-auto-heads-up?logo=npm)](https://www.npmjs.com/package/@giladbarnea/pi-context-auto-heads-up)
-[![tests](https://img.shields.io/github/actions/workflow/status/giladbarnea/pi-context-auto-heads-up/test.yml?branch=main&label=tests&logo=github)](https://github.com/giladbarnea/pi-context-auto-heads-up/actions/workflows/test.yml)
-[![license](https://img.shields.io/github/license/giladbarnea/pi-context-auto-heads-up)](LICENSE)
+[![Pi extension](https://shieldcn.dev/badge/pi-extension.svg?variant=secondary)](https://github.com/earendil-works/pi)
+[![npm version](https://shieldcn.dev/npm/%40giladbarnea%2Fpi-context-auto-heads-up.svg?variant=secondary)](https://www.npmjs.com/package/@giladbarnea/pi-context-auto-heads-up)
+[![CI tests](https://shieldcn.dev/github/ci/giladbarnea/pi-context-auto-heads-up.svg?workflow=test.yml&branch=main&variant=secondary)](https://github.com/giladbarnea/pi-context-auto-heads-up/actions/workflows/test.yml)
+[![Pi 1.5 and 1.6](https://shieldcn.dev/badge/Pi-1.5_%7C_1.6.svg?variant=secondary)](https://github.com/earendil-works/pi)
+[![TypeScript](https://shieldcn.dev/badge/typescript.svg?logo=typescript&variant=secondary)](https://www.typescriptlang.org/)
+[![MIT license](https://shieldcn.dev/github/license/giladbarnea/pi-context-auto-heads-up.svg?variant=secondary)](https://github.com/giladbarnea/pi-context-auto-heads-up/blob/main/LICENSE)
+
+Long sessions run out of context before the work is done. This extension gives the agent a hidden heads-up as its window crosses 50%, 75% and 90% by default, so it can plan around what's left.
 
 </div>
 
-Long coding sessions can run out of context before the work is done. This Pi extension gives the agent a hidden heads-up when usage crosses a configured stop: 50%, 75%, or 90% by default.
-
-The agent gets the guidance inside its model context. The user sees only a small notification that names the crossed threshold.
+---
 
 ## Install
 
@@ -21,42 +23,61 @@ The agent gets the guidance inside its model context. The user sees only a small
 pi install npm:@giladbarnea/pi-context-auto-heads-up
 ```
 
-Run `/reload` in an existing Pi session after installation.
+Pi 1.5 & 1.6 · zero config. In a running session, `/reload`.
 
-## Configure stops
+---
 
-Run `/context-heads-up` to browse stops and preview their messages. Use ↑/↓ to move, Enter to edit the message or select **Add a stop +**, P to change the percentage, A to add, and D to remove. Saved edits preserve unrelated changes from other sessions and apply the merged list immediately, without replaying past crossings. If the stop you edited changed on disk, run `/reload` before editing it again.
+## What you see, what the agent gets
 
-On first startup the extension creates `~/.pi/agent/pi-context-auto-heads-up.json` with the built-in stops, leaving any existing file alone. If `PI_CODING_AGENT_DIR` is set, it uses that directory instead. To edit by hand, set `stops` to an array of `{"percent": 72.5, "message": "Write a handoff if you’re still working."}` objects, then run `/reload`. Percentages must be unique and greater than 0 through 100, and messages cannot be blank. At least one stop is required. To turn off heads-ups, disable the extension.
+You get one small notification:
 
-If the list is empty or Pi cannot otherwise read or validate the file, it warns and uses the built-in stops without changing the file. Fix the file and run `/reload` to edit in Pi again.
+```text
+Gave the agent a 75% context heads-up.
+```
 
-## What the built-in heads-ups do
+The agent gets the guidance inside its context. The built-in stops are opinionated: they treat delegation and handoffs as ways to manage context.
 
-| Usage | Guidance |
-| --- | --- |
-| 50% | Compare progress with remaining context. Consider delegating noisy read-only work. |
-| 75% | Inform the user when substantial work remains. Delegate more implementation work. |
-| 90% | Warn the user and other agents. Write a handoff when unattended. Move direct work to fresh agents. |
+| Usage | The agent is told to |
+|---|---|
+| 50% | Compare progress with the context left; consider delegating noisy read-only work. |
+| 75% | Tell you if substantial work remains; delegate implementation work too. |
+| 90% | Warn you and any agents it manages; write a handoff if unattended; move direct work to fresh agents. |
 
-The wording is intentionally opinionated. It treats delegation and handoffs as context-management tools, not as automatic responses to every large task.
+- **Once per crossing:** each stop fires once on the way up. A jump past several stops sends only the highest.
+- **Never forces a turn:** the heads-up rides into the agent's next model call.
+- **After every compaction**, the agent hears its new usage and is told to ignore readings from before.
 
-## Behavior
+---
 
-- Each threshold fires once per upward crossing.
-- A jump across several thresholds emits only the highest crossed threshold.
-- Compaction clears pending delivery. A later measured decrease can rearm thresholds; warnings already written are not retracted.
-- After every compaction, manual or automatic, the agent gets one hidden notice: “Your context window was just compacted and is now at N% usage. Ignore context usage measurements from before this compaction. You will receive context usage notifications as usual for your current context window.” Pi reports usage as unknown until the first response after compaction, so the notice follows that response. In print mode, when that response is the final answer, the next prompt delivers the notice instead.
-- Mid-run heads-ups are appended persistently after the completed assistant/tool turn. The next natural model call sees them; no extra response is forced.
-- In print mode (`pi -p`), which outputs only a trailing assistant message, a crossing on the final answer is recorded in the session at once instead, keeping the answer printable. The next prompt delivers that heads-up, including after the process exits or the session resumes. A compaction before then discards it, because it measured the pre-compaction context; the compaction notice reports the new usage instead. Removing the recorded stop also discards it. Other modes deliver it immediately.
-- Delivery appends new context without rewriting earlier prompt or tool messages. A heads-up remains in history instead of disappearing after one request.
-- Resuming a session starts from its current percentage. The extension does not emit retrospective heads-ups.
+## Make the stops yours
 
-## Timing and compaction
+Run `/context-heads-up` to browse the stops and preview their messages. `Enter` edits a message, `P` changes a percentage, `A` adds a stop and `D` removes one. Changes apply at once.
 
-A heads-up records the crossing when the turn finishes, **before** Pi's next automatic-compaction decision. Compaction may retain an earlier warning, so treat it as a historical crossing—not a guarantee of current usage. The extension does not retroactively remove delivered warnings or invent a percentage while Pi reports usage as unknown.
+To edit by hand, change `stops` in `~/.pi/agent/pi-context-auto-heads-up.json`, then `/reload`:
 
-Persistent delivery avoids a subtle failure of temporary `context`-hook messages: returning a changed conversation list can fold historical system/tool declarations into a new leading prompt and break preserved-thinking or cache prefixes. See [issue #2](https://github.com/giladbarnea/pi-context-auto-heads-up/issues/2) for the general failure category, official Pi references and controlled evidence.
+```json
+{ "stops": [{ "percent": 72.5, "message": "Write a handoff if you're still working." }] }
+```
+
+Percentages must be unique, above 0 and at most 100. If the file can't be read or validated, Pi warns and uses the built-in stops, leaving the file untouched.
+
+---
+
+## Under the hood
+
+- **Appended, never rewritten:** a heads-up is persisted after the completed turn. Earlier messages stay byte-identical, so the prompt cache holds, and the heads-up stays in history. [Issue #2](https://github.com/giladbarnea/pi-context-auto-heads-up/issues/2) explains why temporary `context`-hook messages are avoided.
+- **Measured, never guessed:** after a compaction or a context edit, the extension waits for the next response's measured usage instead of using an estimate.
+- **Resume starts fresh:** a resumed session starts from its current usage, with no retrospective heads-ups.
+- **Print mode (`pi -p`):** a crossing on the final answer is recorded instead, so the answer stays printable. The next prompt delivers it, even after a resume.
+- **A historical note:** compaction may keep an earlier heads-up in the summary. It records a past crossing, not current usage.
+
+### Works well with
+
+- [`@giladbarnea/pi-time-sense`](https://github.com/giladbarnea/pi-time-sense): the same kind of hidden note, for time: the agent sees the clock and the session's elapsed time.
+- [`@giladbarnea/pi-self-context-meter`](https://github.com/giladbarnea/pi-self-context-meter): the agent can check its usage whenever it wants, between heads-ups.
+- [`@giladbarnea/pi-self-edit-context`](https://github.com/giladbarnea/pi-self-edit-context): a heads-up is a good moment for the agent to fold its own context instead of handing off.
+
+---
 
 ## Development
 
@@ -64,7 +85,6 @@ Persistent delivery avoids a subtle failure of temporary `context`-hook messages
 npm ci
 ./setup.sh
 npm run check
-npm pack --dry-run
 ```
 
-See [DEVELOPMENT.md](DEVELOPMENT.md) for the release process and manual test flow.
+See [DEVELOPMENT.md](DEVELOPMENT.md) for the release process and the manual test flow.
