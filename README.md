@@ -73,9 +73,12 @@ Percentages must be unique, above 0 and at most 100. If the file can't be read o
 
 ### Works well with
 
+- [`@giladbarnea/pi-simple-team`](https://github.com/giladbarnea/pi-simple-team): the built-in stops tell the agent to delegate to a team, and at 90% to warn the teammates it manages; each teammate hears its own heads-ups.
 - [`@giladbarnea/pi-time-sense`](https://github.com/giladbarnea/pi-time-sense): the same kind of hidden note, for time: the agent sees the clock and the session's elapsed time.
 - [`@giladbarnea/pi-self-context-meter`](https://github.com/giladbarnea/pi-self-context-meter): the agent can check its usage whenever it wants, between heads-ups.
 - [`@giladbarnea/pi-self-edit-context`](https://github.com/giladbarnea/pi-self-edit-context): a heads-up is a good moment for the agent to fold its own context instead of handing off.
+- [`@giladbarnea/side`](https://github.com/giladbarnea/pi-side-chat): questions you ask a side chat don't move the main agent's context, so they don't bring its next heads-up closer.
+- [`@giladbarnea/pi-wake`](https://github.com/giladbarnea/pi-wake): a wake starts a turn, and that turn carries whatever heads-up is due; Heads-Up never starts a turn itself.
 
 ---
 
