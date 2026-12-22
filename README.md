@@ -7,7 +7,7 @@
 [![Pi extension](https://shieldcn.dev/badge/pi-extension.svg?variant=secondary)](https://github.com/earendil-works/pi)
 [![npm version](https://shieldcn.dev/npm/%40giladbarnea%2Fpi-context-auto-heads-up.svg?variant=secondary)](https://www.npmjs.com/package/@giladbarnea/pi-context-auto-heads-up)
 [![CI tests](https://shieldcn.dev/github/ci/giladbarnea/pi-context-auto-heads-up.svg?workflow=test.yml&branch=main&variant=secondary)](https://github.com/giladbarnea/pi-context-auto-heads-up/actions/workflows/test.yml)
-[![Pi 1.5 and 1.6](https://shieldcn.dev/badge/Pi-1.5_%7C_1.6.svg?variant=secondary)](https://github.com/earendil-works/pi)
+[![Pi 1.10 and 1.11](https://shieldcn.dev/badge/Pi-1.10_%7C_1.11.svg?variant=secondary)](https://github.com/earendil-works/pi)
 [![TypeScript](https://shieldcn.dev/badge/typescript.svg?logo=typescript&variant=secondary)](https://www.typescriptlang.org/)
 [![MIT license](https://shieldcn.dev/github/license/giladbarnea/pi-context-auto-heads-up.svg?variant=secondary)](https://github.com/giladbarnea/pi-context-auto-heads-up/blob/main/LICENSE)
 
@@ -23,7 +23,7 @@ Long sessions run out of context before the work is done. This extension gives t
 pi install npm:@giladbarnea/pi-context-auto-heads-up
 ```
 
-Pi 1.5 & 1.6 · zero config. In a running session, `/reload`.
+Pi 1.10 & 1.11 · zero config. In a running session, `/reload`.
 
 ---
 

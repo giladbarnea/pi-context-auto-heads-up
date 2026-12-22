@@ -10,7 +10,7 @@ const CONTEXT_WINDOW = 100_000;
 const MEASURED_PER_ESTIMATED = 1.3;
 
 const piVersion = (await new Response(Bun.spawn([piBinary, "--version"], { stdout: "pipe" }).stdout).text()).trim();
-if (!/^1\.[78]\.\d+$/.test(piVersion)) throw new Error(`these tests target Pi 1.7 or 1.8, got ${JSON.stringify(piVersion)} from ${piBinary}`);
+if (!/^1\.1[01]\.\d+$/.test(piVersion)) throw new Error(`these tests target Pi 1.10 or 1.11, got ${JSON.stringify(piVersion)} from ${piBinary}`);
 
 type Reply = { text: string } | { tool: string } | { overloaded: true };
 /** A prompt, a `!!` command (output stored but kept out of model context), or a fresh process resuming the session with `-c`. */
