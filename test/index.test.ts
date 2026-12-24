@@ -58,9 +58,10 @@ function createHarness(initialContextPercent: number | null, branch: BranchEntry
 	const notifications: string[] = [];
 	const queuedMessages: Array<{ message: HeadsUpMessage; options: { triggerTurn?: boolean } }> = [];
 	let questions = 0;
+	const model = { api: "anthropic-messages", contextWindow: 100 };
 	const extensionContext = {
-		getContextUsage: () => { questions++; return { tokens: contextPercent, contextWindow: 100, percent: contextPercent }; },
-		model: { api: "anthropic-messages", contextWindow: 100 },
+		getContextUsage: () => { questions++; return { tokens: contextPercent, contextWindow: model.contextWindow, percent: contextPercent }; },
+		model,
 		mode,
 		hasPendingMessages: () => pendingMessages,
 		// Pi measures a reading only from a response newer than every context edit and compaction; the harness's readings are such measurements.
@@ -115,6 +116,7 @@ function createHarness(initialContextPercent: number | null, branch: BranchEntry
 			return frames.join("\n");
 		},
 		setContextPercent(value: number | null) { contextPercent = value; },
+		setContextWindow(value: number) { model.contextWindow = value; },
 		setPendingMessages(value: boolean) { pendingMessages = value; },
 		/** How often the extension has asked Pi for the branch or the context size. */
 		questions: () => questions,
@@ -471,4 +473,28 @@ test("a compaction notice owed on the branch navigated to is sent at the next tu
 	await harness.emit("turn_end");
 
 	expect(harness.queuedMessages.map(({ message }) => message.customType)).toEqual(["context-auto-heads-up-compaction-notice"]);
+});
+
+test("switching to a larger window during a tool round still warns about the stop crossed in that window", async () => {
+	const harness = createHarness(10);
+	await harness.emit("session_start");
+	await harness.emit("turn_end");
+	await harness.emit("message_end", { message: response(80) });
+	harness.setContextWindow(120);
+	await harness.emit("model_select");
+	harness.setContextPercent((80 / 120) * 100);
+	await harness.emit("turn_end", { message: response(80), toolResults: [{}] });
+
+	expect(harness.queuedMessages.map(({ message }) => message.content.slice(0, 51))).toEqual(["Automatic heads-up: context usage just crossed 50%."]);
+});
+
+test("a warning still waiting after a prompt is sent at the next turn's end, even when that turn crosses nothing", async () => {
+	const harness = createHarness(30, [{ type: "custom", customType: "context-auto-heads-up-crossing", data: { threshold: 50 } }]);
+	await harness.emit("session_start");
+	await harness.emit("turn_end");
+	harness.setContextPercent(80);
+	await harness.emit("before_agent_start");
+	await harness.emit("turn_end");
+
+	expect(harness.queuedMessages.map(({ message }) => message.content.slice(0, 55))).toEqual(["Automatic heads up: you just crossed 75% context window"]);
 });

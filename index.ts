@@ -106,10 +106,15 @@ export default function (pi: ExtensionAPI) {
 		stopListening ??= pi.on("turn_end", endTurn);
 	}
 
+	/** The highest stop that this reading newly reaches. */
+	function findCrossedStop(contextPercent: number): Stop | undefined {
+		return stops.filter(({ percent }) => previousContextPercent < percent && contextPercent >= percent).at(-1);
+	}
+
 	function observeContextUsage(ctx: ExtensionContext, currentContextPercent = getContextPercent(ctx)): void {
 		if (currentContextPercent === null) return;
 
-		const crossedStop = stops.filter(({ percent }) => previousContextPercent < percent && currentContextPercent >= percent).at(-1);
+		const crossedStop = findCrossedStop(currentContextPercent);
 		previousContextPercent = currentContextPercent;
 		if (pendingStop && currentContextPercent < pendingStop.percent) pendingStop = undefined;
 		if (crossedStop) pendingStop = crossedStop;
@@ -176,11 +181,13 @@ export default function (pi: ExtensionAPI) {
 		if (message.role === "assistant") turnTokens = message.stopReason === "error" || message.stopReason === "aborted" ? 0 : calculateContextTokens(message.usage);
 		else if (message.role !== "toolResult") return;
 		else if (turnTokens > 0) turnTokens += estimateTokens(message);
+		if (stopListening) return;
 		// A model that only routes takes its window from the model that answered, which only Pi knows.
 		const contextWindow = ctx.model && ctx.model.api !== "pi-virtual" ? ctx.model.contextWindow : 0;
-		const counted = turnTokens > 0 && contextWindow > 0;
-		if (counted) observeContextUsage(ctx, (turnTokens / contextWindow) * 100);
-		if (!counted || pendingStop) listenForTurnEnd();
+		const contextPercent = contextWindow > 0 ? (turnTokens / contextWindow) * 100 : 0;
+		// With something to say, or no size of our own, change nothing here: the turn's end asks Pi and decides.
+		if (contextPercent > 0 && !pendingStop && !findCrossedStop(contextPercent)) previousContextPercent = contextPercent;
+		else listenForTurnEnd();
 	});
 
 	// The first turn also asks Pi: a resumed session can owe a compaction notice.
