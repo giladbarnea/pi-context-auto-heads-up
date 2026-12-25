@@ -1,6 +1,6 @@
 /** Give the agent a hidden heads-up at configured context stops and after each compaction. */
 import { join } from "node:path";
-import { calculateContextTokens, getAgentDir, getLastAssistantUsage, type ExtensionAPI, type ExtensionContext, type SessionEntry, type TurnEndEvent } from "@earendil-works/pi-coding-agent";
+import { calculateContextTokens, estimateTokens, getAgentDir, getLastAssistantUsage, type ExtensionAPI, type ExtensionContext, type SessionEntry, type TurnEndEvent } from "@earendil-works/pi-coding-agent";
 import { openSettings } from "./settings-screen.ts";
 import { DEFAULT_STOPS, loadStops, saveStopEdit, type Stop } from "./settings.ts";
 
@@ -88,6 +88,9 @@ export default function (pi: ExtensionAPI) {
 	let pendingStop: Stop | undefined;
 	let stops = DEFAULT_STOPS;
 	let settingsError: string | undefined;
+	let stopListening: (() => void) | undefined;
+	/** The running turn's size as Pi counts it: the response's measured usage plus an estimate per tool result. 0 while only Pi can tell. */
+	let turnTokens = 0;
 	const settingsPath = join(getAgentDir(), "pi-context-auto-heads-up.json");
 
 	function discardRemovedCrossing(ctx: ExtensionContext): void {
@@ -98,10 +101,20 @@ export default function (pi: ExtensionAPI) {
 		}
 	}
 
+	// Pi builds the whole context for each question about its size, and again for each turn_end handler. So count per message, and listen for a turn's end only when needed.
+	function listenForTurnEnd(): void {
+		stopListening ??= pi.on("turn_end", endTurn);
+	}
+
+	/** The highest stop that this reading newly reaches. */
+	function findCrossedStop(contextPercent: number): Stop | undefined {
+		return stops.filter(({ percent }) => previousContextPercent < percent && contextPercent >= percent).at(-1);
+	}
+
 	function observeContextUsage(ctx: ExtensionContext, currentContextPercent = getContextPercent(ctx)): void {
 		if (currentContextPercent === null) return;
 
-		const crossedStop = stops.filter(({ percent }) => previousContextPercent < percent && currentContextPercent >= percent).at(-1);
+		const crossedStop = findCrossedStop(currentContextPercent);
 		previousContextPercent = currentContextPercent;
 		if (pendingStop && currentContextPercent < pendingStop.percent) pendingStop = undefined;
 		if (crossedStop) pendingStop = crossedStop;
@@ -139,7 +152,12 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_compact", () => {
 		pendingStop = undefined;
 		pi.appendEntry(COMPACTION_ENTRY_TYPE, {});
+		listenForTurnEnd();
 	});
+
+	// Either can leave something for the turn's end that counting cannot see: a notice owed on another branch, or another window.
+	pi.on("session_tree", listenForTurnEnd);
+	pi.on("model_select", listenForTurnEnd);
 
 	pi.on("before_agent_start", (_event, ctx) => {
 		observeContextUsage(ctx);
@@ -159,12 +177,33 @@ export default function (pi: ExtensionAPI) {
 		return notice && { message: notice };
 	});
 
-	pi.on("turn_end", (event, ctx) => {
+	pi.on("message_end", ({ message }, ctx) => {
+		if (message.role === "assistant") turnTokens = message.stopReason === "error" || message.stopReason === "aborted" ? 0 : calculateContextTokens(message.usage);
+		else if (message.role !== "toolResult") return;
+		else if (turnTokens > 0) turnTokens += estimateTokens(message);
+		if (stopListening) return;
+		// A model that only routes takes its window from the model that answered, which only Pi knows.
+		const contextWindow = ctx.model && ctx.model.api !== "pi-virtual" ? ctx.model.contextWindow : 0;
+		const contextPercent = contextWindow > 0 ? (turnTokens / contextWindow) * 100 : 0;
+		// With something to say, or no size of our own, change nothing here: the turn's end asks Pi and decides.
+		if (contextPercent > 0 && !pendingStop && !findCrossedStop(contextPercent)) previousContextPercent = contextPercent;
+		else listenForTurnEnd();
+	});
+
+	// The first turn also asks Pi: a resumed session can owe a compaction notice.
+	listenForTurnEnd();
+
+	function endTurn(event: TurnEndEvent, ctx: ExtensionContext): void {
+		stopListening?.();
+		stopListening = undefined;
 		observeContextUsage(ctx, getRequestContextPercent(event.message, ctx));
 		observeContextUsage(ctx);
 		const keepAnswerLast = mustKeepAnswerLast(event, ctx);
-		const notice = keepAnswerLast ? undefined : takeCompactionNotice(ctx);
+		const owesNotice = hasUndeliveredCompaction(ctx);
+		const notice = owesNotice && !keepAnswerLast ? takeCompactionNotice(ctx) : undefined;
 		if (notice) pi.sendMessage(notice, { triggerTurn: false });
+		// A notice still owed waits for a later turn's end.
+		else if (owesNotice) listenForTurnEnd();
 		if (!pendingStop) return;
 
 		const stop = pendingStop;
@@ -177,5 +216,5 @@ export default function (pi: ExtensionAPI) {
 
 		ctx.ui.notify(`Gave the agent a ${stop.percent}% context heads-up.`);
 		pi.sendMessage(headsUpMessage(stop.message), { triggerTurn: false });
-	});
+	}
 }

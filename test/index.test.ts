@@ -43,6 +43,10 @@ function measuredResponse(contextPercent: number | null): BranchEntry {
 	return { type: "message", message: { role: "assistant", stopReason: "stop", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: contextPercent ?? 0 } } };
 }
 
+function response(contextPercent: number | null) {
+	return { role: "assistant", stopReason: "stop", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: contextPercent ?? 0 } };
+}
+
 function createHarness(initialContextPercent: number | null, branch: BranchEntry[] = [], mode = "tui") {
 	let contextPercent = initialContextPercent;
 	let pendingMessages = false;
@@ -53,12 +57,15 @@ function createHarness(initialContextPercent: number | null, branch: BranchEntry
 	let newMessage: string | undefined;
 	const notifications: string[] = [];
 	const queuedMessages: Array<{ message: HeadsUpMessage; options: { triggerTurn?: boolean } }> = [];
+	let questions = 0;
+	const model = { api: "anthropic-messages", contextWindow: 100 };
 	const extensionContext = {
-		getContextUsage: () => ({ tokens: contextPercent, contextWindow: 100, percent: contextPercent }),
+		getContextUsage: () => { questions++; return { tokens: contextPercent, contextWindow: model.contextWindow, percent: contextPercent }; },
+		model,
 		mode,
 		hasPendingMessages: () => pendingMessages,
 		// Pi measures a reading only from a response newer than every context edit and compaction; the harness's readings are such measurements.
-		sessionManager: { getBranch: () => [...branch, measuredResponse(contextPercent)] },
+		sessionManager: { getBranch: () => { questions++; return [...branch, measuredResponse(contextPercent)]; } },
 		ui: {
 			notify(message: string) { notifications.push(message); },
 			async editor() { return newMessage; },
@@ -80,7 +87,10 @@ function createHarness(initialContextPercent: number | null, branch: BranchEntry
 	} as unknown as ExtensionContext;
 	const pi = {
 		registerCommand(name: string, command: { handler: CommandHandler }) { commands.set(name, command.handler); },
-		on(eventName: string, handler: EventHandler) { handlers.set(eventName, [...handlers.get(eventName) ?? [], handler]); },
+		on(eventName: string, handler: EventHandler) {
+			handlers.set(eventName, [...handlers.get(eventName) ?? [], handler]);
+			return () => handlers.set(eventName, handlers.get(eventName)!.filter((registered) => registered !== handler));
+		},
 		sendMessage(message: HeadsUpMessage, options: { triggerTurn?: boolean }) {
 			queuedMessages.push({ message, options });
 			branch.push({ type: "custom_message", customType: message.customType, content: message.content });
@@ -106,11 +116,17 @@ function createHarness(initialContextPercent: number | null, branch: BranchEntry
 			return frames.join("\n");
 		},
 		setContextPercent(value: number | null) { contextPercent = value; },
+		setContextWindow(value: number) { model.contextWindow = value; },
 		setPendingMessages(value: boolean) { pendingMessages = value; },
+		/** How often the extension has asked Pi for the branch or the context size. */
+		questions: () => questions,
+		listensForTurnEnd: () => handlers.get("turn_end")!.length > 0,
 		async emit(eventName: string, event: Record<string, unknown> = eventName === "turn_end" ? { toolResults: [{}] } : {}) {
-			const eventHandlers = handlers.get(eventName);
+			// Pi ends the response's message before the turn, and calls only the turn_end handlers registered by then.
+			const withMessage = eventName === "turn_end" ? { message: response(contextPercent), ...event } : event;
+			if (eventName === "turn_end") await this.emit("message_end", { message: withMessage.message });
+			const eventHandlers = handlers.get(eventName) ?? (["message_end", "model_select", "session_tree"].includes(eventName) ? [] : undefined);
 			if (!eventHandlers) throw new Error(`Missing ${eventName} handler`);
-			const withMessage = eventName === "turn_end" ? { message: { role: "assistant", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 } }, ...event } : event;
 			const results: Array<{ message?: HeadsUpMessage } | undefined> = [];
 			for (const handler of eventHandlers) {
 				const result = await handler(withMessage, extensionContext) as { message?: HeadsUpMessage } | undefined;
@@ -405,4 +421,80 @@ test("a recorded crossing resumed across a compaction this extension did not obs
 	await harness.emit("turn_end");
 	const delivered = harness.branch.filter((entry) => entry.type === "custom_message").map((entry) => entry.content!.slice(0, 51));
 	expect(delivered).toEqual(["Automatic heads-up: context usage just crossed 50%."]);
+});
+
+/** A tool result of about `tokens` tokens by Pi's chars/4 estimate. */
+function toolResult(tokens: number) {
+	return { role: "toolResult", content: [{ type: "text", text: "x".repeat(tokens * 4) }] };
+}
+
+test("a tool round with nothing to say asks Pi nothing and leaves the turn's end unheard", async () => {
+	const harness = createHarness(10);
+	await harness.emit("session_start");
+	await harness.emit("turn_end");
+	const questions = harness.questions();
+	await harness.emit("message_end", { message: response(20) });
+	await harness.emit("message_end", { message: toolResult(10) });
+
+	expect(harness.listensForTurnEnd()).toBe(false);
+	expect(harness.questions()).toBe(questions);
+});
+
+test("a tool result that crosses a stop gets the warning at that turn's end", async () => {
+	const harness = createHarness(10);
+	await harness.emit("session_start");
+	await harness.emit("turn_end");
+	await harness.emit("message_end", { message: response(49) });
+	await harness.emit("message_end", { message: toolResult(20) });
+	harness.setContextPercent(69);
+	await harness.emit("turn_end", { message: response(49), toolResults: [{}] });
+
+	expect(harness.queuedMessages.map(({ message }) => message.content.slice(0, 51))).toEqual(["Automatic heads-up: context usage just crossed 50%."]);
+});
+
+test("a model switch during a turn is sized at that turn's end", async () => {
+	const harness = createHarness(10);
+	await harness.emit("session_start");
+	await harness.emit("turn_end");
+	await harness.emit("message_end", { message: response(40) });
+	await harness.emit("model_select");
+	harness.setContextPercent(80);
+	await harness.emit("turn_end", { message: response(40), toolResults: [{}] });
+
+	expect(harness.queuedMessages.map(({ message }) => message.content.slice(0, 55))).toEqual(["Automatic heads up: you just crossed 75% context window"]);
+});
+
+test("a compaction notice owed on the branch navigated to is sent at the next turn's end", async () => {
+	const harness = createHarness(30);
+	await harness.emit("session_start");
+	await harness.emit("turn_end");
+	harness.branch.push({ type: "custom", customType: "context-auto-heads-up-compaction" });
+	await harness.emit("session_tree");
+	await harness.emit("turn_end");
+
+	expect(harness.queuedMessages.map(({ message }) => message.customType)).toEqual(["context-auto-heads-up-compaction-notice"]);
+});
+
+test("switching to a larger window during a tool round still warns about the stop crossed in that window", async () => {
+	const harness = createHarness(10);
+	await harness.emit("session_start");
+	await harness.emit("turn_end");
+	await harness.emit("message_end", { message: response(80) });
+	harness.setContextWindow(120);
+	await harness.emit("model_select");
+	harness.setContextPercent((80 / 120) * 100);
+	await harness.emit("turn_end", { message: response(80), toolResults: [{}] });
+
+	expect(harness.queuedMessages.map(({ message }) => message.content.slice(0, 51))).toEqual(["Automatic heads-up: context usage just crossed 50%."]);
+});
+
+test("a warning still waiting after a prompt is sent at the next turn's end, even when that turn crosses nothing", async () => {
+	const harness = createHarness(30, [{ type: "custom", customType: "context-auto-heads-up-crossing", data: { threshold: 50 } }]);
+	await harness.emit("session_start");
+	await harness.emit("turn_end");
+	harness.setContextPercent(80);
+	await harness.emit("before_agent_start");
+	await harness.emit("turn_end");
+
+	expect(harness.queuedMessages.map(({ message }) => message.content.slice(0, 55))).toEqual(["Automatic heads up: you just crossed 75% context window"]);
 });

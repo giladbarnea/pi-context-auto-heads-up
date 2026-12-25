@@ -47,6 +47,13 @@ const CONTEXT_EDITOR = `export default function (pi) {
 }
 `;
 
+/** A model that only routes. It declares a ten times larger window than the model that answers, whose window Pi then uses. */
+const ROUTER = `export default function (pi) {
+	pi.registerVirtualModel({ provider: "fixture", id: "router", name: "Router", contextWindow: ${10 * CONTEXT_WINDOW},
+		route: () => ({ model: { provider: "fixture", id: "fixture-model" }, thinkingLevel: "off" }) });
+}
+`;
+
 /** A prompt that, measured, fills about `percent` of the context window. */
 function bigPrompt(percent: number): string {
 	return `BIG_PROMPT${" pad".repeat(Math.round((CONTEXT_WINDOW * percent) / 100 / MEASURED_PER_ESTIMATED))}`;
@@ -56,14 +63,16 @@ function bigPrompt(percent: number): string {
  * Run steps through real Pi with this extension against scripted replies, sharing one session.
  * `rpc` runs steps in one `pi --mode rpc` process until a restart; `json` runs `pi -p --mode json` per prompt, resuming with `-c`.
  */
-async function runPi(mode: "rpc" | "json", steps: Step[], replies: Reply[], options: { contextEditor?: boolean; maxRetries?: number } = {}) {
+async function runPi(mode: "rpc" | "json", steps: Step[], replies: Reply[], options: { contextEditor?: boolean; maxRetries?: number; router?: boolean } = {}) {
 	const home = mkdtempSync(join(tmpdir(), "context-heads-up-estimate-"));
 	const agentDirectory = join(home, "agent");
 	const workDirectory = join(home, "work");
 	const editorFile = join(home, "context-editor.js");
+	const routerFile = join(home, "router.js");
 	mkdirSync(agentDirectory, { recursive: true });
 	mkdirSync(workDirectory, { recursive: true });
 	writeFileSync(editorFile, CONTEXT_EDITOR);
+	writeFileSync(routerFile, ROUTER);
 	const measuredPercents: number[] = [];
 	const server = Bun.serve({
 		port: 0,
@@ -86,7 +95,7 @@ async function runPi(mode: "rpc" | "json", steps: Step[], replies: Reply[], opti
 	writeFileSync(join(agentDirectory, "settings.json"), JSON.stringify({ compaction: { enabled: false }, retry, quietStartup: true }));
 	const environment = { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, PI_CODING_AGENT_DIR: agentDirectory, PI_OFFLINE: "1", NO_UPDATE_NOTIFIER: "1" };
 	const baseArguments = [piBinary, "--offline", "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-themes", "--no-context-files",
-		"-e", extensionDirectory, ...(options.contextEditor ? ["-e", editorFile] : []), "--model", "fixture/fixture-model"];
+		"-e", extensionDirectory, ...(options.contextEditor ? ["-e", editorFile] : []), ...(options.router ? ["-e", routerFile] : []), "--model", options.router ? "fixture/router" : "fixture/fixture-model"];
 	try {
 		if (mode === "rpc") {
 			const processes: Array<Array<Exclude<Step, { restart: true }>>> = [[]];
@@ -209,5 +218,17 @@ test("resuming after a large `!!` output starts from the measured usage, so a la
 	const result = await runPi("rpc", [bigPrompt(40), LARGE_EXCLUDED_OUTPUT, { restart: true }, bigPrompt(15)], [{ text: "OK" }, { text: "OK" }]);
 	expectBelow50(result.measuredPercents.slice(0, 1), 1);
 	expect(result.measuredPercents[1]!, `measured ${JSON.stringify(result.measuredPercents)}`).toBeGreaterThanOrEqual(50);
+	expect(result.headsUps).toEqual(["50"]);
+});
+
+test("a response that fails before measuring a big prompt still gets the warning at its turn's end, from Pi's estimate", async () => {
+	const result = await runPi("rpc", ["tiny first prompt", bigPrompt(80)], [{ text: "OK" }, { overloaded: true }]);
+	expect(result.measuredPercents).toHaveLength(2);
+	expect(result.headsUps).toEqual(["50"]);
+});
+
+test("under a model that only routes, a turn is sized against the window of the model that answered", async () => {
+	const result = await runPi("rpc", ["tiny first prompt", bigPrompt(60)], [{ text: "OK" }, { text: "OK" }], { router: true });
+	expect(result.measuredPercents).toHaveLength(2);
 	expect(result.headsUps).toEqual(["50"]);
 });
