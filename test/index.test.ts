@@ -261,9 +261,9 @@ test("compaction leaves a delivered warning historical and allows a later recros
 	await harness.emit("turn_end");
 
 	expect(harness.queuedMessages.map(({ message }) => message.content.slice(0, 76))).toEqual([
-		"[Automatic] Automatic heads up: you just crossed 90% context window usage. U",
+		"[Automatic] You just crossed 90% context window usage. Unless you have compl",
 		"[Automatic] Your context window was just compacted and is now at 35% usage. ",
-		"[Automatic] Automatic heads-up: context usage just crossed 50%. If more than",
+		"[Automatic] Context usage just crossed 50%. If more than half the expected w",
 	]);
 });
 
@@ -432,8 +432,8 @@ test("a recorded crossing resumed across a compaction this extension did not obs
 	harness.setContextPercent(51);
 	await harness.emit("before_agent_start");
 	await harness.emit("turn_end");
-	const delivered = harness.branch.filter((entry) => entry.type === "custom_message").map((entry) => entry.content!.slice(0, 63));
-	expect(delivered).toEqual(["[Automatic] Automatic heads-up: context usage just crossed 50%."]);
+	const delivered = harness.branch.filter((entry) => entry.type === "custom_message").map((entry) => entry.content!.slice(0, 43));
+	expect(delivered).toEqual(["[Automatic] Context usage just crossed 50%."]);
 });
 
 /** A tool result of about `tokens` tokens by Pi's chars/4 estimate. */
@@ -462,7 +462,7 @@ test("a tool result that crosses a stop gets the warning at that turn's end", as
 	harness.setContextPercent(69);
 	await harness.emit("turn_end", { message: response(49), toolResults: [{}] });
 
-	expect(harness.queuedMessages.map(({ message }) => message.content.slice(0, 63))).toEqual(["[Automatic] Automatic heads-up: context usage just crossed 50%."]);
+	expect(harness.queuedMessages.map(({ message }) => message.content.slice(0, 43))).toEqual(["[Automatic] Context usage just crossed 50%."]);
 });
 
 test("a model switch during a turn is sized at that turn's end", async () => {
@@ -474,7 +474,7 @@ test("a model switch during a turn is sized at that turn's end", async () => {
 	harness.setContextPercent(80);
 	await harness.emit("turn_end", { message: response(40), toolResults: [{}] });
 
-	expect(harness.queuedMessages.map(({ message }) => message.content.slice(0, 67))).toEqual(["[Automatic] Automatic heads up: you just crossed 75% context window"]);
+	expect(harness.queuedMessages.map(({ message }) => message.content.slice(0, 47))).toEqual(["[Automatic] You just crossed 75% context window"]);
 });
 
 test("a compaction notice owed on the branch navigated to is sent at the next turn's end", async () => {
@@ -498,7 +498,7 @@ test("switching to a larger window during a tool round still warns about the sto
 	harness.setContextPercent((80 / 120) * 100);
 	await harness.emit("turn_end", { message: response(80), toolResults: [{}] });
 
-	expect(harness.queuedMessages.map(({ message }) => message.content.slice(0, 63))).toEqual(["[Automatic] Automatic heads-up: context usage just crossed 50%."]);
+	expect(harness.queuedMessages.map(({ message }) => message.content.slice(0, 43))).toEqual(["[Automatic] Context usage just crossed 50%."]);
 });
 
 test("a warning still waiting after a prompt is sent at the next turn's end, even when that turn crosses nothing", async () => {
@@ -509,5 +509,5 @@ test("a warning still waiting after a prompt is sent at the next turn's end, eve
 	await harness.emit("before_agent_start");
 	await harness.emit("turn_end");
 
-	expect(harness.queuedMessages.map(({ message }) => message.content.slice(0, 67))).toEqual(["[Automatic] Automatic heads up: you just crossed 75% context window"]);
+	expect(harness.queuedMessages.map(({ message }) => message.content.slice(0, 47))).toEqual(["[Automatic] You just crossed 75% context window"]);
 });
