@@ -88,8 +88,8 @@ test("a configured decimal stop supplies the exact custom warning when a print s
 	expect(invocations.map(({ stdout }) => stdout)).toEqual(["FIRST_ANSWER\n", "SECOND_ANSWER\n"]);
 	expect(requests).toHaveLength(2);
 	expect(entries.filter((entry) => entry.customType === "context-auto-heads-up").map(({ content, display }) => ({ content, display })))
-		.toEqual([{ content: message, display: false }]);
-	expect(JSON.stringify(requests[1]!.messages)).toContain(JSON.stringify(message));
+		.toEqual([{ content: `[Automatic] ${message}`, display: false }]);
+	expect(JSON.stringify(requests[1]!.messages)).toContain(JSON.stringify(`[Automatic] ${message}`));
 });
 
 const BUILT_INS = [
@@ -109,7 +109,7 @@ test.each([
 	expect(invocations[0]!.stderr).toContain("using built-in stops");
 	expect(invocations[0]!.stderr).toContain(settingsFilename);
 	expect(invocations[0]!.stderr).toContain(problem);
-	expect(entries.filter((entry) => entry.customType === "context-auto-heads-up").map(({ content }) => content)).toEqual([BUILT_INS[1]!.message]);
+	expect(entries.filter((entry) => entry.customType === "context-auto-heads-up").map(({ content }) => content)).toEqual([`[Automatic] ${BUILT_INS[1]!.message}`]);
 	expect(savedSettings).toBe(settings);
 });
 
@@ -119,7 +119,7 @@ test("invalid UTF-8 falls back to built-ins without modifying any bytes", async 
 	expect(invocations[0]!.exitCode).toBe(0);
 	expect(invocations[0]!.stdout).toContain("ANSWER");
 	expect(savedBytes).toEqual(corrupt);
-	expect(entries.filter((entry) => entry.customType === "context-auto-heads-up").map(({ content }) => content)).toEqual([BUILT_INS[1]!.message]);
+	expect(entries.filter((entry) => entry.customType === "context-auto-heads-up").map(({ content }) => content)).toEqual([`[Automatic] ${BUILT_INS[1]!.message}`]);
 	expect(invocations[0]!.stderr).toContain("using built-in stops");
 	expect(invocations[0]!.stderr).toContain("UTF-8");
 });
@@ -128,7 +128,7 @@ test("a correctly encoded replacement character is preserved as custom text", as
 	const settings = '{"stops":[{"percent":60,"message":"�"}]}';
 	const { invocations, entries } = await runPrint([{ text: "ANSWER", inputTokens: 76_000 }], { mode: "json", settingsAtPrompt: [settings] });
 	expect(invocations[0]!.stderr).toBe("");
-	expect(entries.filter((entry) => entry.customType === "context-auto-heads-up").map(({ content }) => content)).toEqual(["�"]);
+	expect(entries.filter((entry) => entry.customType === "context-auto-heads-up").map(({ content }) => content)).toEqual(["[Automatic] �"]);
 });
 
 test("a valid list without the pending stop drops it; re-adding the stop does not replay it", async () => {
@@ -164,7 +164,7 @@ test("a crossing recorded on a final answer reaches the next prompt's model call
 	expect(invocations.map(({ stdout }) => stdout)).toEqual(["FIRST_ANSWER\n", "SECOND_ANSWER\n"]);
 	expect(requests).toHaveLength(2);
 	expect(JSON.stringify(requests[0]!.messages)).not.toContain("crossed 75%");
-	expect(JSON.stringify(requests[1]!.messages)).toContain(JSON.stringify(BUILT_INS[1]!.message));
+	expect(JSON.stringify(requests[1]!.messages)).toContain(JSON.stringify(`[Automatic] ${BUILT_INS[1]!.message}`));
 	expect(requests[1]!.system).toEqual(requests[0]!.system);
 	expect(requests[1]!.tools).toEqual(requests[0]!.tools);
 	const withoutCacheControl = (messages: unknown[]) => JSON.parse(JSON.stringify(messages, (key, value: unknown) => key === "cache_control" ? undefined : value)) as unknown[];
