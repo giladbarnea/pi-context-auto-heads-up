@@ -2,7 +2,7 @@
 
 <!-- Pi shows new entries after an update: what's new for the user (improvements, fixes, breaking changes), in one to three short lines. Add yours at the top, under "## Unreleased"; the release writes the version number. -->
 
-## Unreleased
+## 0.0.15
 
 - Every message to the agent now starts with `[Automatic]`, so it does not read like one from you. Your settings stay as they are.
 
