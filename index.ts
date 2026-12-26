@@ -4,8 +4,11 @@ import { calculateContextTokens, estimateTokens, getAgentDir, getLastAssistantUs
 import { openSettings } from "./settings-screen.ts";
 import { DEFAULT_STOPS, loadStops, saveStopEdit, type Stop } from "./settings.ts";
 
-function headsUpMessage(content: string): { customType: "context-auto-heads-up"; content: string; display: false } {
-	return { customType: "context-auto-heads-up", content, display: false };
+/** Opens every message, so the agent does not take it for the user's. */
+const TAG = "[Automatic] ";
+
+function headsUpMessage(text: string): { customType: "context-auto-heads-up"; content: string; display: false } {
+	return { customType: "context-auto-heads-up", content: TAG + text, display: false };
 }
 
 const CROSSING_ENTRY_TYPE = "context-auto-heads-up-crossing";
@@ -18,11 +21,11 @@ type CompactionNotice = {
 	readonly display: false;
 };
 
-/** @example compactionNotice(21.4).content.startsWith("Your context window was just compacted and is now at 21% usage.") → true */
+/** @example compactionNotice(21.4).content.startsWith("[Automatic] Your context window was just compacted and is now at 21% usage.") → true */
 function compactionNotice(contextPercent: number): CompactionNotice {
 	return {
 		customType: COMPACTION_NOTICE_TYPE,
-		content: `Your context window was just compacted and is now at ${Math.round(contextPercent)}% usage. Ignore context usage measurements from before this compaction. You will receive context usage notifications as usual for your current context window.`,
+		content: `${TAG}Your context window was just compacted and is now at ${Math.round(contextPercent)}% usage. Ignore context usage measurements from before this compaction. You will receive context usage notifications as usual for your current context window.`,
 		display: false,
 	};
 }
